@@ -1,23 +1,41 @@
-version: '3.8'
-
 services:
-  # ---- 主下載服務 ----
+  # ---- Web 服务 + 下载器（单进程，SQLite 持久化任务） ----
   downloader:
     build: .
     image: jable-downloader:latest
     container_name: jable_downloader
+    ports:
+      - "8000:8000"
     environment:
-      - URL=${URL:-}          # 透過環境變數傳入影片網址
+      - DOWNLOAD_DIR=/downloads
+      - TASK_DB=/app/data/tasks.db
+      - JABLE_CONFIG_DIR=/config          # 凭据/token 存在挂载卷，不打进镜像
+      - MAX_WORKERS=${MAX_WORKERS:-2}
+      - BAIDU_REMOTE_DIR=${BAIDU_REMOTE_DIR:-/apps/jable-downloader}
+      - BAIDU_UPLOAD_ENABLED=${BAIDU_UPLOAD_ENABLED:-1}
+      - BAIDU_UPLOAD_WORKERS=${BAIDU_UPLOAD_WORKERS:-4}
+      - API_KEY=${API_KEY:-}
+      - UPLOAD_RETRY_MAX=${UPLOAD_RETRY_MAX:-3}
+      - TASK_RETENTION_DAYS=${TASK_RETENTION_DAYS:-30}
+      - NETDISK_VERIFY_INTERVAL=${NETDISK_VERIFY_INTERVAL:-3600}
+      - MIN_FREE_DISK_MB=${MIN_FREE_DISK_MB:-2048}
+    # 凭据通过宿主机环境变量或 env_file 注入，绝不写进 compose / 镜像
+    env_file:
+      - path: ${JABLE_ENV_FILE:-/etc/jable-downloader/jable.env}
+        required: false
     volumes:
-      - ./downloads:/downloads  # 本機 downloads 資料夾 ←→ 容器內 /downloads
-    stdin_open: true            # 保持 stdin 開啟（互動模式）
-    tty: true
+      - ./downloads:/downloads
+      - ./data:/app/data
+      - jable_config:/config
+    restart: unless-stopped
 
-  # ---- (可選) Redis 任務佇列 ----
-  # 未來擴充成多任務排隊下載時使用
+  # ---- (可选) 任务队列扩展预留 ----
+  # 当前版本用 SQLite + ThreadPoolExecutor，不依赖 Redis
+  # 需要时执行：docker compose --profile queue up -d
   redis:
     image: redis:7-alpine
     container_name: jable_redis
+    profiles: ["queue"]
     ports:
       - "6379:6379"
     volumes:
@@ -26,3 +44,4 @@ services:
 
 volumes:
   redis_data:
+  jable_config:

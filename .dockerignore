@@ -30,3 +30,10 @@ downloads/
 
 # Kubernetes manifests（不需打包進 image）
 k8s/
+
+# 本機任務資料庫 / 工作區資料（容器內重新建立）
+data/
+.workbuddy/
+
+# 憑證（用volume或環境變數傳入容器，不要打進image）
+.env

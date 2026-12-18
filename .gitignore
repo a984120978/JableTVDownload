@@ -23,3 +23,10 @@ chromedriver*
 
 # 下載資料夾（影片可能很大）
 downloads/
+
+# 憑證（絕對不能 commit）
+.env
+
+# 本機執行期資料（任務庫、下載產物）
+data/
+.workbuddy/

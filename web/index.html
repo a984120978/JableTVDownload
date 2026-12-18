@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>JableTVDownload · 任务管理器</title>
+<script src="/vendor/vue.global.prod.js"></script>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#181b22; --panel2:#1f232c; --line:#2b303b;
+    --text:#e6e8ee; --muted:#8b93a4; --accent:#5b8cff; --accent2:#7c5cff;
+    --green:#2ecc71; --red:#ff5c5c; --amber:#f5a623; --gray:#6b7280; --cyan:#22d3ee;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
+  [v-cloak]{display:none}
+  .wrap{max-width:1180px;margin:0 auto;padding:28px 20px 60px}
+  header{display:flex;align-items:center;justify-content:space-between;margin-bottom:24px;flex-wrap:wrap;gap:12px}
+  h1{font-size:22px;font-weight:650;letter-spacing:.3px}
+  h1 span{color:var(--accent)}
+  .conn{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:12px}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 8px var(--green)}
+  .dot.off{background:var(--red);box-shadow:0 0 8px var(--red)}
+  .cards{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:22px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:15px 16px}
+  .card .n{font-size:26px;font-weight:700;line-height:1.1}
+  .card .l{color:var(--muted);font-size:12px;margin-top:6px}
+  .card.pending .n{color:var(--amber)} .card.running .n{color:var(--accent)}
+  .card.success .n{color:var(--green)} .card.failed .n{color:var(--red)}
+  .card.cancelled .n{color:var(--gray)}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:20px}
+  .panel-title{font-size:13px;font-weight:600;color:var(--muted);margin-bottom:12px;text-transform:uppercase;letter-spacing:.6px}
+  .form{display:flex;gap:10px;flex-wrap:wrap}
+  input[type=text],textarea{flex:1;min-width:240px;background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:9px;padding:11px 13px;font:inherit;outline:none}
+  input[type=text]:focus,textarea:focus{border-color:var(--accent)}
+  button{background:var(--accent);color:#fff;border:0;border-radius:9px;padding:11px 20px;font:inherit;font-weight:600;cursor:pointer;transition:.15s}
+  button:hover{filter:brightness(1.12)} button:disabled{opacity:.5;cursor:not-allowed}
+  button.ghost{background:var(--panel2);color:var(--muted);border:1px solid var(--line);padding:7px 12px;font-size:12px}
+  button.ghost:hover{color:var(--text);border-color:var(--accent)}
+  button.ghost.danger:hover{color:var(--red);border-color:var(--red)}
+  .tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
+  .tab{background:transparent;color:var(--muted);border:1px solid transparent;padding:7px 14px;border-radius:8px;font-size:13px;font-weight:500}
+  .tab:hover{color:var(--text)} .tab.on{background:var(--panel2);color:var(--text);border-color:var(--line)}
+  .task{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:10px}
+  .task-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+  .task-name{font-weight:650;font-size:15px;word-break:break-all}
+  .badge{font-size:11px;padding:3px 9px;border-radius:20px;font-weight:600;white-space:nowrap}
+  .b-pending{background:rgba(245,166,35,.15);color:var(--amber)}
+  .b-running{background:rgba(91,140,255,.16);color:var(--accent)}
+  .b-success{background:rgba(46,204,113,.15);color:var(--green)}
+  .b-failed{background:rgba(255,92,92,.15);color:var(--red)}
+  .b-cancelled{background:rgba(107,114,128,.18);color:#9ca3af}
+  .b-disabled{background:rgba(107,114,128,.14);color:#7b8290}
+  .b-uploading{background:rgba(34,211,238,.15);color:var(--cyan)}
+  .url{color:var(--muted);font-size:12px;word-break:break-all;margin:7px 0 10px}
+  .bar{height:6px;background:#11141a;border-radius:4px;overflow:hidden;margin:9px 0 6px}
+  .fill{height:100%;border-radius:4px;transition:width .35s ease;background:linear-gradient(90deg,var(--accent),var(--accent2))}
+  .fill.success{background:var(--green)} .fill.failed{background:var(--red)} .fill.pending{background:var(--gray)}
+  .meta{display:flex;justify-content:space-between;gap:10px;color:var(--muted);font-size:12px;flex-wrap:wrap}
+  .msg{color:var(--cyan);font-size:12px;margin-top:5px}
+  .err{color:var(--red);font-size:12px;margin-top:5px;word-break:break-all}
+  .actions{display:flex;gap:6px;margin-top:11px}
+  .empty{text-align:center;color:var(--muted);padding:36px 0;font-size:13px}
+  .toast{position:fixed;bottom:24px;right:24px;background:var(--panel2);border:1px solid var(--line);border-left:3px solid var(--red);padding:12px 16px;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.4);z-index:99;max-width:360px}
+  @media(max-width:760px){.cards{grid-template-columns:repeat(3,1fr)}}
+</style>
+</head>
+<body>
+<div id="app" v-cloak>
+<div class="wrap">
+  <header>
+    <h1>JableTV<span>Download</span> <small style="font-size:12px;color:var(--muted);font-weight:400">/ 任务管理器</small></h1>
+    <div style="display:flex;align-items:center;gap:8px">
+      <input type="password" v-model="apiKey" @keyup.enter="saveApiKey" placeholder="API Key（如已启用）" style="width:150px;padding:6px 9px;font-size:12px">
+      <button class="ghost" @click="saveApiKey" style="padding:6px 10px">保存</button>
+      <div class="conn"><span class="dot" :class="{off:!connected}"></span>{{ connected ? '实时连接' : '重连中…' }}</div>
+    </div>
+  </header>
+
+  <div class="cards">
+    <div class="card pending"><div class="n">{{ stats.pending||0 }}</div><div class="l">待开始</div></div>
+    <div class="card running"><div class="n">{{ stats.running||0 }}</div><div class="l">下载中</div></div>
+    <div class="card success"><div class="n">{{ stats.success||0 }}</div><div class="l">已完成</div></div>
+    <div class="card failed"><div class="n">{{ stats.failed||0 }}</div><div class="l">失败</div></div>
+    <div class="card cancelled"><div class="n">{{ stats.cancelled||0 }}</div><div class="l">已取消</div></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">新建下载任务</div>
+    <div class="form">
+      <input type="text" v-model="url" placeholder="https://jable.tv/videos/xxxxx/" @keyup.enter="submit" :disabled="submitting">
+      <button @click="submit" :disabled="submitting || !url.trim()">{{ submitting ? '提交中…' : '添加任务' }}</button>
+    </div>
+    <div style="margin-top:10px;font-size:12px;color:var(--muted)">
+      并发上限 {{ config.max_workers || '?' }} · 下载目录 <code>{{ config.download_dir }}</code> · 支持连续添加多个任务
+      <span v-if="config.baidu_netdisk" style="margin-left:8px">
+        · 百度网盘：<span :style="{color: config.baidu_netdisk.enabled ? 'var(--cyan)' : 'var(--muted)'}">
+          {{ config.baidu_netdisk.enabled ? '已启用 → ' + config.baidu_netdisk.remote_dir : (config.baidu_netdisk.can_refresh ? '令牌已过期' : '未授权') }}
+        </span>
+        <button v-if="config.baidu_netdisk.has_app_credentials && !config.baidu_netdisk.enabled" class="ghost" style="margin-left:6px;padding:4px 10px" @click="startAuth">{{ authBusy ? '授权中…' : '授权网盘' }}</button>
+      </span>
+    </div>
+    <div v-if="auth.user_code" style="margin-top:12px;padding:12px;background:var(--panel2);border:1px solid var(--accent);border-radius:8px">
+      <div style="font-size:13px;margin-bottom:8px">
+        请在浏览器打开 <a :href="auth.verification_url" target="_blank" style="color:var(--accent)">{{ auth.verification_url }}</a>
+        ，输入用户码 <b style="color:var(--cyan);font-size:16px;letter-spacing:1px">{{ auth.user_code }}</b> 完成授权
+      </div>
+      <div v-if="auth.qrcode_url" style="margin-bottom:8px"><img :src="auth.qrcode_url" alt="授权二维码" style="width:120px;height:120px;background:#fff;border-radius:6px"></div>
+      <div style="font-size:12px;color:var(--muted)">{{ authMsg }}（有效期 {{ auth.expires_in }} 秒）</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">任务列表</div>
+    <div class="tabs">
+      <button v-for="t in tabs" :key="t.value" class="tab" :class="{on:filter===t.value}" @click="filter=t.value">
+        {{ t.label }}<span v-if="t.value && stats[t.value]" style="opacity:.6"> ({{ stats[t.value] }})</span>
+      </button>
+    </div>
+    <div v-if="filtered.length===0" class="empty">这里还没有任务</div>
+    <div v-for="t in filtered" :key="t.id" class="task">
+      <div class="task-head">
+        <div class="task-name">{{ t.title || t.id }}</div>
+        <span class="badge" :class="'b-'+t.status">{{ label[t.status]||t.status }}</span>
+      </div>
+      <div class="url">{{ t.url }}</div>
+      <div class="bar"><div class="fill" :class="t.status" :style="{width:(t.progress||0)+'%'}"></div></div>
+      <div class="meta">
+        <span>{{ t.stage||'-' }} · {{ t.progress||0 }}% · {{ t.message||'' }}</span>
+        <span>{{ t.duration!=null ? '耗时 '+t.duration+'s · ' : '' }}{{ fmt(t.created_at) }}</span>
+      </div>
+      <div v-if="t.upload_status && t.upload_status!=='disabled'" class="meta" style="margin-top:8px">
+        <span>网盘上传：<span class="badge" :class="'b-'+t.upload_status">{{ uploadLabel[t.upload_status]||t.upload_status }}</span>
+          <span v-if="t.upload_status==='uploading'"> {{ t.upload_progress||0 }}%</span>
+        </span>
+        <span v-if="t.upload_path" style="color:var(--cyan)">{{ t.upload_path }}</span>
+      </div>
+      <div class="meta" v-if="t.upload_bytes" style="margin-top:5px">
+        <span>{{ (t.upload_bytes/1048576).toFixed(1) }} MB<span v-if="t.upload_chunks"> · {{ t.upload_chunks }} 分片</span></span>
+        <span v-if="t.upload_finished_at && t.upload_started_at">耗时 {{ Math.round(t.upload_finished_at-t.upload_started_at) }}s</span>
+      </div>
+      <div class="meta" v-if="t.upload_status==='success'" style="margin-top:4px">
+        <span :style="{color: t.local_deleted ? 'var(--green)' : 'var(--amber)'}">
+          {{ t.local_deleted ? '✓ 本地文件已清理' : '本地文件保留' }}
+        </span>
+        <span v-if="t.upload_verified">✓ 网盘复核通过</span>
+      </div>
+      <div v-if="t.upload_error" class="err">网盘上传失败: {{ t.upload_error }}</div>
+      <div v-if="t.error" class="err">✕ {{ t.error }}</div>
+      <div v-if="t.output_path && t.status==='success' && !t.local_deleted" class="msg">✓ {{ t.output_path }}</div>
+      <div class="actions">
+        <button v-if="t.status==='pending'||t.status==='running'" class="ghost danger" @click="cancel(t.id)">取消</button>
+        <button v-if="t.status==='success' && t.upload_status!=='uploading' && config.baidu_netdisk && config.baidu_netdisk.enabled" class="ghost" @click="retryUpload(t.id)">重试上传</button>
+        <button class="ghost" @click="toggleLogs(t.id)">{{ logsFor===t.id ? '收起日志' : '上传日志' }}</button>
+        <button class="ghost" @click="remove(t.id)">删除记录</button>
+      </div>
+      <div v-if="logsFor===t.id && uploadLogs.length" style="margin-top:10px;background:#0d1016;border:1px solid var(--line);border-radius:7px;padding:10px;max-height:220px;overflow:auto">
+        <div v-for="(l,i) in uploadLogs" :key="i" style="font:11px/1.7 ui-monospace,Consolas,monospace;color:var(--muted)">
+          <span style="color:#5d6575">{{ fmtTime(l.ts) }}</span>
+          <span :style="{color:l.level==='error'?'var(--red)':(l.level==='ok'?'var(--green)':'var(--cyan)')}"> [{{ l.phase }}]</span>
+          {{ l.message }}
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div v-if="toast" class="toast">{{ toast }}</div>
+</div>
+
+<script>
+const { createApp, ref, computed, onMounted, onUnmounted } = Vue;
+createApp({
+  setup(){
+    const tasks = ref([]), stats = ref({}), config = ref({});
+    const url = ref(''), filter = ref(''), submitting = ref(false);
+    const connected = ref(false), toast = ref('');
+    const auth = ref({}), authBusy = ref(false), authMsg = ref('等待授权…');
+    const logsFor = ref(null), uploadLogs = ref([]);
+    let authTimer = null;
+    const fmtTime = ts => ts ? new Date(ts*1000).toLocaleTimeString('zh-CN',{hour12:false}) : '';
+    const tabs = [
+      {value:'',label:'全部'}, {value:'running',label:'下载中'}, {value:'pending',label:'待开始'},
+      {value:'success',label:'已完成'}, {value:'failed',label:'失败'}, {value:'cancelled',label:'已取消'}
+    ];
+    const label = {pending:'待开始',running:'下载中',success:'已完成',failed:'失败',cancelled:'已取消'};
+    const uploadLabel = {disabled:'未配置',uploading:'上传中',success:'成功',failed:'失败'};
+    const filtered = computed(()=> filter.value ? tasks.value.filter(t=>t.status===filter.value) : tasks.value);
+
+    let es=null, timer=null, refreshing=false, pendingRefresh=false;
+    const fmt = ts => ts ? new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}) : '';
+    const notify = m => { toast.value=m; setTimeout(()=>toast.value='',3500); };
+
+    // API Key：从 localStorage 读，所有请求统一带上；401 时提示输入
+    const apiKey = ref(localStorage.getItem('jable_api_key') || '');
+    function apiFetch(url, opts={}){
+      const headers = Object.assign({}, opts.headers||{});
+      if(apiKey.value) headers['X-API-Key'] = apiKey.value;
+      return fetch(url, Object.assign({}, opts, {headers})).then(r=>{
+        if(r.status===401 && !url.includes('/api/config')){
+          notify('API Key 无效或缺失，请在下方输入');
+        }
+        return r;
+      });
+    }
+    function saveApiKey(){
+      localStorage.setItem('jable_api_key', apiKey.value.trim());
+      notify('API Key 已保存'); loadConfig(); refresh();
+    }
+
+    async function refresh(){
+      if(refreshing){ pendingRefresh=true; return; }
+      refreshing=true;
+      try{
+        const r = await apiFetch('/api/tasks?limit=300');
+        const d = await r.json();
+        tasks.value = d.tasks; stats.value = d.stats;
+      }catch(e){ connected.value=false; }
+      finally{ refreshing=false; if(pendingRefresh){ pendingRefresh=false; refresh(); } }
+    }
+    async function loadConfig(){
+      try{ config.value = await (await apiFetch('/api/config')).json(); }catch(e){}
+    }
+    function connect(){
+      if(es) es.close();
+      const q = apiKey.value ? ('?api_key='+encodeURIComponent(apiKey.value)) : '';
+      es = new EventSource('/api/events'+q);
+      es.onopen = ()=>{ connected.value=true; refresh(); };
+      es.onerror = ()=>{ connected.value=false; };
+      es.addEventListener('snapshot', e=>{ try{ stats.value=JSON.parse(e.data).stats; }catch(_){} });
+      ['task','removed'].forEach(ev=> es.addEventListener(ev, ()=>refresh()));
+    }
+    async function submit(){
+      if(!url.value.trim()) return;
+      submitting.value=true;
+      try{
+        const r = await apiFetch('/api/tasks',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({url:url.value.trim()})});
+        const d = await r.json();
+        if(r.status===200) notify(d.detail || '该影片已存在，未重复下载');
+        else { url.value=''; notify('任务已添加'); }
+        await refresh();
+      }catch(e){ notify('提交失败: '+e); }
+      finally{ submitting.value=false; }
+    }
+    async function cancel(id){
+      try{ await apiFetch('/api/tasks/'+id+'/cancel',{method:'POST'}); await refresh(); }
+      catch(e){ notify('取消失败: '+e); }
+    }
+    async function remove(id){
+      try{ await apiFetch('/api/tasks/'+id,{method:'DELETE'}); await refresh(); }
+      catch(e){ notify('删除失败: '+e); }
+    }
+    async function toggleLogs(id){
+      if(logsFor.value===id){ logsFor.value=null; return; }
+      logsFor.value=id;
+      try{
+        const d = await (await apiFetch('/api/tasks/'+id+'/upload-logs')).json();
+        uploadLogs.value=d.logs;
+      }catch(e){ uploadLogs.value=[]; }
+    }
+    async function retryUpload(id){
+      try{
+        const r = await apiFetch('/api/tasks/'+id+'/retry-upload',{method:'POST'});
+        if(r.ok){ notify('已开始上传'); await refresh(); }
+        else notify('无法重试上传');
+      }catch(e){ notify('重试失败: '+e); }
+    }
+    async function startAuth(){
+      authBusy.value=true;
+      try{
+        auth.value = await (await apiFetch('/api/netdisk/auth/start',{method:'POST'})).json();
+        authMsg.value='等待你在浏览器完成授权…';
+        let tries=0;
+        if(authTimer) clearInterval(authTimer);
+        authTimer=setInterval(async ()=>{
+          tries++;
+          if(tries*5 > auth.value.expires_in){ clearInterval(authTimer); authMsg.value='授权码已过期，请重新发起'; authBusy.value=false; return; }
+          try{
+            const r = await apiFetch('/api/netdisk/auth/poll',{method:'POST'});
+            const d = await r.json();
+            if(d.status==='ok'){
+              clearInterval(authTimer); authBusy.value=false; auth.value={};
+              notify('网盘授权成功'); await loadConfig(); await refresh();
+            } else if(d.detail){ authMsg.value=d.detail; }
+          }catch(e){}
+        },5000);
+      }catch(e){
+        const d = await e.json().catch(()=>({}));
+        notify('授权发起失败: '+(d.detail||e));
+      } finally { if(!authTimer) authBusy.value=false; }
+    }
+    onMounted(()=>{ loadConfig(); refresh(); connect(); timer=setInterval(refresh,5000); });
+    onUnmounted(()=>{ if(es)es.close(); if(timer)clearInterval(timer); if(authTimer)clearInterval(authTimer); });
+    return {tasks,stats,config,url,filter,submitting,connected,toast,tabs,label,uploadLabel,filtered,
+            fmt,fmtTime,submit,cancel,remove,retryUpload,toggleLogs,logsFor,uploadLogs,
+            auth,authBusy,authMsg,startAuth,apiKey,saveApiKey};
+  }
+}).mount('#app');
+</script>
+</body>
+</html>

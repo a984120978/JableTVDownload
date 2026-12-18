@@ -1,9 +1,9 @@
 # ---- Base Image ----
-# 使用輕量的 Python 3.11 映像檔
-FROM python:3.11-slim
+# Debian 13 (trixie) + Python 3.13，与目标部署系统一致
+FROM python:3.13-slim-trixie
 
 # ---- 系統套件安裝 ----
-# 安裝 Chromium (headless browser) + ChromeDriver + FFmpeg
+# Chromium (headless browser) + ChromeDriver + FFmpeg
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     chromium \
@@ -11,29 +11,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # ---- 環境變數 ----
-# 告知 Selenium 使用系統的 Chromium
-ENV CHROME_BIN=/usr/bin/chromium
-ENV CHROMEDRIVER_PATH=/usr/bin/chromedriver
+ENV CHROME_BIN=/usr/bin/chromium \
+    CHROMEDRIVER_PATH=/usr/bin/chromedriver \
+    DOWNLOAD_DIR=/downloads \
+    TASK_DB=/app/data/tasks.db \
+    PYTHONUNBUFFERED=1
 
-# ---- 工作目錄 ----
 WORKDIR /app
 
-# ---- 安裝 Python 依賴 ----
-# 先複製 requirements.txt，利用 Docker 快取機制加速重建
+# ---- Python 依賴 ----
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# ---- 複製專案程式碼 ----
+# ---- 程式碼 ----
 COPY . .
+RUN mkdir -p /downloads /app/data
 
-# ---- 掛載點 ----
-# 下載的影片會存放到 /downloads，可透過 -v 掛載到本機
-VOLUME ["/downloads"]
+VOLUME ["/downloads", "/app/data"]
+EXPOSE 8000
 
-# 預設工作目錄切到下載資料夾
-WORKDIR /downloads
-
-# ---- 啟動指令 ----
-# 執行主程式，透過環境變數 URL 傳入影片網址
-# 用法: docker run -e URL="https://jable.tv/..." jable-downloader
-CMD ["python", "/app/main.py"]
+# Web 管理界面 + API
+CMD ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]
