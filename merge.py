@@ -1,27 +1,31 @@
 import os
 import time
-from tqdm import tqdm
+
+from crawler import segment_filename
 
 
 def mergeMp4(folderPath, tsList):
-    """產生 FFmpeg concat 用的清單檔案，不再進行二進位串接以節省時間與 IO"""
+    """产生 FFmpeg concat 用的清单档案，使用安全顺序文件名避免注入与路径问题。"""
     start_time = time.time()
-    # video_name = folderPath.split(os.path.sep)[-1]
-    concat_list_path = os.path.join(folderPath, 'concat_list.txt')
+    concat_list_path = os.path.join(folderPath, "concat_list.txt")
 
-    print('正在準備合成清單..')
+    print("正在准备合成清单..")
     total = len(tsList)
-    with open(concat_list_path, 'w', encoding='utf-8') as f:
+    written = 0
+    missing = 0
+    with open(concat_list_path, "w", encoding="utf-8") as f:
         for i in range(total):
-            file = tsList[i].split('/')[-1][0:-3] + '.mp4'
+            file = segment_filename(i)
             full_path = os.path.join(folderPath, file)
-            if os.path.exists(full_path):
-                # FFmpeg concat file 格式: file 'path/to/file'
-                # 使用相對路徑或絕對路徑皆可，這裡用檔名即可，因為會在 folderPath 執行 ffmpeg
+            if os.path.isfile(full_path) and os.path.getsize(full_path) > 0:
                 f.write(f"file '{file}'\n")
+                written += 1
             else:
-                print(f'警告: 缺少片段 {file}')
+                missing += 1
+                print(f"警告: 缺少片段 {file}")
+
+    if written == 0:
+        raise RuntimeError("没有可用的视频片段可供合成")
 
     elapsed = time.time() - start_time
-    print('花費 {0:.2f} 秒 準備合成清單'.format(elapsed))
-
+    print(f"花费 {elapsed:.2f} 秒 准备合成清单（有效 {written}/{total}，缺失 {missing}）")

@@ -16,15 +16,17 @@ VIDEO = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
 
 
 def main():
-    for k in ("BAIDU_ACCESS_TOKEN", "BAIDU_REFRESH_TOKEN"):
-        os.environ.pop(k, None)
-
+    bn.reset_client()
     client = bn.get_client()
     if client.enabled:
-        print("已有有效 token，跳过授权，直接上传")
+        print("已有有效 token，跳过授权，直接上传", flush=True)
     else:
-        info = client.start_device_auth()
-        bn.save_auth_state(client._device)
+        try:
+            info = client.start_device_auth()
+        except bn.BaiduUploadError as e:
+            print(f"发起授权失败: {e}", flush=True)
+            sys.exit(1)
+
         print("=" * 50, flush=True)
         print("请在浏览器打开:", info["verification_url"], flush=True)
         print("输入用户码:", info["user_code"], flush=True)
@@ -37,7 +39,11 @@ def main():
         deadline = time.time() + int(info.get("expires_in", 300))
         while time.time() < deadline:
             time.sleep(interval)
-            result = client.poll_device_auth()
+            try:
+                result = client.poll_device_auth()
+            except bn.BaiduUploadError as e:
+                print(f"授权轮询失败: {e}", flush=True)
+                sys.exit(1)
             if result.get("status") == "ok":
                 print("授权成功，token 已落盘", flush=True)
                 break
@@ -46,13 +52,13 @@ def main():
                 continue
         else:
             print("授权码已过期，请重新运行本脚本", flush=True)
-            return
+            sys.exit(1)
 
     if not os.path.isfile(VIDEO):
         print(f"视频不存在: {VIDEO}", flush=True)
-        return
+        sys.exit(1)
 
-    print(f"开始上传: {VIDEO} ({os.path.getsize(VIDEO)/1024/1024:.1f} MB)", flush=True)
+    print(f"开始上传: {VIDEO} ({os.path.getsize(VIDEO) / 1024 / 1024:.1f} MB)", flush=True)
     last = -1
 
     def progress(pct, detail):
@@ -65,7 +71,8 @@ def main():
         result = client.upload(VIDEO, progress=progress)
         print("上传完成:", result, flush=True)
     except Exception as e:
-        print("上传失败:", f"{type(e).__name__}: {e}", flush=True)
+        print("上传失败:", bn.sanitize_error(f"{type(e).__name__}: {e}"), flush=True)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

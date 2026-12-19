@@ -24,11 +24,17 @@
 import hashlib
 import json
 import os
+import posixpath
+import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
+
+from exceptions import DownloadCancelled
 
 BASE = "https://pan.baidu.com/rest/2.0"
 PCS_BASE = "https://d.pcs.baidu.com/rest/2.0/pcs"
@@ -45,6 +51,26 @@ TIER_LIMITS = {
 }
 SLICE_MD5_SIZE = 256 * 1024  # 校验段：文件前 256KB
 TIMEOUT = 60
+UPLOADID_TTL = 20 * 3600     # 百度 uploadid 有效期约 24h，留安全余量
+
+# 需要脱敏的敏感参数（兼容 URL query 与普通键值日志）
+_SENSITIVE_PARAM_RE = re.compile(
+    r"(\b(?:access_token|refresh_token|client_secret|api_key|code)\s*=\s*)[^&\s\"'<>]+",
+    re.IGNORECASE,
+)
+
+
+def sanitize_error(text: str) -> str:
+    """脱敏异常信息中的敏感令牌与密钥，避免落库或回显给前端。"""
+    if not text:
+        return ""
+    cleaned = _SENSITIVE_PARAM_RE.sub(r"\1***", str(text))
+    # 兜底替换当前内存/环境变量里的敏感值
+    for env_key in ("BAIDU_SECRET_KEY", "BAIDU_ACCESS_TOKEN", "BAIDU_REFRESH_TOKEN", "API_KEY"):
+        val = os.environ.get(env_key, "").strip()
+        if len(val) >= 6 and val in cleaned:
+            cleaned = cleaned.replace(val, "***")
+    return cleaned
 
 
 def plan_chunk_size(size: int, vip_type: int = 0) -> tuple[int, int]:
@@ -53,6 +79,8 @@ def plan_chunk_size(size: int, vip_type: int = 0) -> tuple[int, int]:
     规则：分片数 ≤ 1024；分片大小 4MB 对齐；不超过该等级单分片上限。
     超过单文件上限（普通 4GB / 会员 10GB / 超会 20GB）直接报错，不白传。
     """
+    if size <= 0:
+        raise BaiduUploadError(-1, "文件大小为 0 字节，无法上传")
     max_chunk, max_file = TIER_LIMITS.get(vip_type, TIER_LIMITS[0])
     if size > max_file:
         raise BaiduUploadError(
@@ -105,7 +133,10 @@ def load_dotenv() -> None:
                 continue
             key, value = line.split("=", 1)
             key = key.strip()
-            value = value.strip().strip('"').strip("'")
+            value = value.strip()
+            # 仅剥离成对的外层引号，避免误截断密钥内容
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                value = value[1:-1]
             if key and key not in os.environ:
                 os.environ[key] = value
 
@@ -116,22 +147,35 @@ def load_token_file() -> dict:
         return {}
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
 def save_token_file(data: dict) -> None:
+    """以 0600 权限原子写入 token 文件，消除权限竞争窗口与多写冲突。"""
     path = token_file()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        fd = os.open(str(tmp), flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 class BaiduUploadError(RuntimeError):
@@ -140,7 +184,15 @@ class BaiduUploadError(RuntimeError):
     def __init__(self, errno, message, raw=None):
         self.errno = errno
         self.raw = raw
-        super().__init__(f"百度网盘 API 错误 {errno}: {message}")
+        super().__init__(f"百度网盘 API 错误 {errno}: {sanitize_error(str(message))}")
+
+
+# 进程级共享锁，确保多线程/多实例间不会并发消费同一单次 refresh_token
+_GLOBAL_TOKEN_LOCK = threading.RLock()
+_AUTH_STATE_LOCK = threading.Lock()
+_auth_state: dict | None = None
+_client_singleton: "BaiduNetdisk | None" = None
+_client_init_lock = threading.Lock()
 
 
 class BaiduNetdisk:
@@ -149,149 +201,220 @@ class BaiduNetdisk:
         self.app_id = os.environ.get("BAIDU_APP_ID", "").strip()
         self.app_key = os.environ.get("BAIDU_APP_KEY", "").strip()
         self.secret_key = os.environ.get("BAIDU_SECRET_KEY", "").strip()
-        self.remote_dir = os.environ.get("BAIDU_REMOTE_DIR", "/apps/jable-downloader").strip()
+        self.remote_dir = os.environ.get("BAIDU_REMOTE_DIR", "/apps/jable-downloader").strip() or "/apps/jable-downloader"
+        self._upload_switch = os.environ.get("BAIDU_UPLOAD_ENABLED", "1").strip() != "0"
 
-        # token 优先环境变量，其次落盘文件
+        # 优先使用已落盘的新鲜 token（刷新/授权后的新值），否则回退环境变量
         token_data = load_token_file()
         self.access_token = (
-            os.environ.get("BAIDU_ACCESS_TOKEN", "").strip() or token_data.get("access_token", "")
+            token_data.get("access_token", "").strip()
+            or os.environ.get("BAIDU_ACCESS_TOKEN", "").strip()
         )
         self.refresh_token = (
-            os.environ.get("BAIDU_REFRESH_TOKEN", "").strip() or token_data.get("refresh_token", "")
+            token_data.get("refresh_token", "").strip()
+            or os.environ.get("BAIDU_REFRESH_TOKEN", "").strip()
         )
-        self.expires_at = token_data.get("expires_at", 0)
-        self.enabled = (
-            bool(self.access_token)
-            and os.environ.get("BAIDU_UPLOAD_ENABLED", "1") != "0"
-        )
-        self._session = requests.Session()
-        self._token_lock = threading.Lock()
+        self.expires_at = float(token_data.get("expires_at", 0) or 0)
+        self._token_lock = _GLOBAL_TOKEN_LOCK
+        self._local = threading.local()
         self._device: dict | None = None  # 当前设备码授权会话
+
+    @property
+    def enabled(self) -> bool:
+        with self._token_lock:
+            has_token = bool(self.access_token)
+            can_refresh = bool(self.refresh_token and self.app_key and self.secret_key)
+            return self._upload_switch and (has_token or can_refresh)
+
+    def _get_session(self) -> requests.Session:
+        """每线程独立 Session，保证线程安全并统一携带百度网盘 UA。"""
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(UA)
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            self._local.session = sess
+        return sess
+
+    def _sync_from_disk_locked(self) -> None:
+        """在持锁状态下同步磁盘上可能更新的 token（兼容多处修改）。"""
+        token_data = load_token_file()
+        disk_access = token_data.get("access_token", "").strip()
+        disk_refresh = token_data.get("refresh_token", "").strip()
+        disk_exp = float(token_data.get("expires_at", 0) or 0)
+        if disk_access and (not self.access_token or disk_exp > self.expires_at):
+            self.access_token = disk_access
+            if disk_refresh:
+                self.refresh_token = disk_refresh
+            self.expires_at = disk_exp
 
     def config_summary(self) -> dict:
         """给前端展示的配置摘要，不含任何密钥明文。"""
-        has_app = bool(self.app_key and self.secret_key)
-        token_ok = bool(self.access_token) and (not self.expires_at or self.expires_at > time.time())
-        return {
-            "enabled": self.enabled and token_ok,
-            "has_app_credentials": has_app,
-            "app_id": self.app_id,
-            "has_access_token": bool(self.access_token),
-            "token_valid": token_ok,
-            "can_refresh": bool(self.refresh_token and has_app),
-            "remote_dir": self.remote_dir,
-            "chunk_size_mb": MIN_CHUNK_SIZE // 1024 // 1024,
-        }
+        with self._token_lock:
+            self._sync_from_disk_locked()
+            has_app = bool(self.app_key and self.secret_key)
+            token_ok = bool(self.access_token) and (not self.expires_at or self.expires_at > time.time())
+            can_refresh = bool(self.refresh_token and has_app)
+            effective_enabled = self._upload_switch and (token_ok or can_refresh)
+            return {
+                "enabled": effective_enabled,
+                "upload_switch": self._upload_switch,
+                "has_app_credentials": has_app,
+                "app_id": self.app_id,
+                "has_access_token": bool(self.access_token),
+                "token_valid": token_ok,
+                "can_refresh": can_refresh,
+                "remote_dir": self.remote_dir,
+                "chunk_size_mb": MIN_CHUNK_SIZE // 1024 // 1024,
+            }
+
+    def _safe_json(self, resp: requests.Response) -> dict:
+        try:
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise BaiduUploadError(-1, f"非预期 JSON 响应: {str(data)[:200]}")
+            return data
+        except ValueError:
+            raise BaiduUploadError(-1, f"非 JSON 响应 (HTTP {resp.status_code}): {resp.text[:200]}")
+
+    def _request_json(self, method: str, url: str, **kwargs) -> dict:
+        try:
+            resp = self._get_session().request(method, url, timeout=TIMEOUT, **kwargs)
+        except requests.RequestException as exc:
+            raise BaiduUploadError(-1, f"网络请求失败: {type(exc).__name__}: {sanitize_error(str(exc))}") from None
+        return self._safe_json(resp)
 
     # ---------- 设备码授权 ----------
     def start_device_auth(self) -> dict:
         """发起设备码授权，返回给用户展示的 user_code / verification_url。"""
         if not (self.app_key and self.secret_key):
             raise BaiduUploadError(-1, "缺少 BAIDU_APP_KEY/BAIDU_SECRET_KEY，无法发起授权")
-        resp = self._session.get(
+        data = self._request_json(
+            "GET",
             DEVICE_CODE_URL,
             params={
                 "response_type": "device_code",
                 "client_id": self.app_key,
                 "scope": "basic,netdisk",
             },
-            headers=UA,
-            timeout=TIMEOUT,
         )
-        data = resp.json()
         if "device_code" not in data:
-            raise BaiduUploadError(-1, f"获取设备码失败: {data}")
-        self._device = data
-        save_auth_state(data)
+            raise BaiduUploadError(-1, f"获取设备码失败: {data.get('error_description') or data.get('error') or data}")
+        with _AUTH_STATE_LOCK:
+            self._device = data
+            save_auth_state(data)
         return {
             "user_code": data["user_code"],
             "verification_url": data.get("verification_url", "https://openapi.baidu.com/device"),
             "qrcode_url": data.get("qrcode_url"),
-            "expires_in": data.get("expires_in", 300),
-            "interval": data.get("interval", 5),
+            "expires_in": int(data.get("expires_in", 300)),
+            "interval": int(data.get("interval", 5)),
         }
 
     def poll_device_auth(self) -> dict:
         """用设备码换取 token。用户未授权时返回 pending，让调用方继续轮询。"""
-        if not self._device:
-            raise BaiduUploadError(-1, "尚未发起设备码授权，请先调用 start_device_auth")
-        device_code = self._device["device_code"]
-        resp = self._session.get(
+        with _AUTH_STATE_LOCK:
+            device = self._device or _auth_state
+        if not device or "device_code" not in device:
+            raise BaiduUploadError(-1, "尚未发起设备码授权，请先点击「授权网盘」")
+        device_code = device["device_code"]
+        # 使用 POST 表单传递敏感 client_secret 与 device_code，避免进入 URL
+        data = self._request_json(
+            "POST",
             OAUTH_TOKEN,
-            params={
+            data={
                 "grant_type": "device_token",
                 "code": device_code,
                 "client_id": self.app_key,
                 "client_secret": self.secret_key,
             },
-            headers=UA,
-            timeout=TIMEOUT,
         )
-        data = resp.json()
         if "access_token" not in data:
-            err = data.get("error", "")
+            err = str(data.get("error", ""))
             # 用户还没点授权
             if "authorization_pending" in err or "pending" in err or "slow_down" in err:
                 return {"status": "pending", "raw_error": err}
-            raise BaiduUploadError(-1, f"换取 token 失败: {data}")
+            if "expired" in err or "denied" in err:
+                with _AUTH_STATE_LOCK:
+                    self._device = None
+                    save_auth_state(None)
+            desc = data.get("error_description") or err or "授权失败"
+            raise BaiduUploadError(-1, f"换取 token 失败: {desc}")
         with self._token_lock:
             self.access_token = data["access_token"]
             self.refresh_token = data.get("refresh_token", self.refresh_token)
             self.expires_at = time.time() + int(data.get("expires_in", 2592000))
-            self.enabled = True
-        save_token_file({
-            "access_token": self.access_token,
-            "refresh_token": self.refresh_token,
-            "expires_at": self.expires_at,
-        })
-        self._device = None
-        save_auth_state(None)
+            save_token_file({
+                "access_token": self.access_token,
+                "refresh_token": self.refresh_token,
+                "expires_at": self.expires_at,
+            })
+        with _AUTH_STATE_LOCK:
+            self._device = None
+            save_auth_state(None)
         return {"status": "ok", "expires_in": data.get("expires_in"), "scope": data.get("scope")}
 
     # ---------- token ----------
-    def refresh_access_token(self) -> str:
-        """用 refresh_token 换取新的 access_token（refresh_token 单次有效，必须保存新值）。"""
-        if not (self.refresh_token and self.app_key and self.secret_key):
-            raise BaiduUploadError(-1, "缺少 refresh_token 或应用凭据，无法刷新令牌")
-        params = {
-            "grant_type": "refresh_token",
-            "refresh_token": self.refresh_token,
-            "client_id": self.app_key,
-            "client_secret": self.secret_key,
-        }
-        resp = self._session.get(OAUTH_TOKEN, params=params, headers=UA, timeout=TIMEOUT)
-        data = resp.json()
-        if "error" in data or "access_token" not in data:
-            raise BaiduUploadError(-1, f"刷新令牌失败: {data}")
+    def refresh_access_token(self, failed_token: str | None = None) -> str:
+        """用 refresh_token 换取新的 access_token（全程持锁，防止并发消耗单次 refresh_token）。"""
         with self._token_lock:
+            self._sync_from_disk_locked()
+            # 双重检查：若其他线程已刷新为新 token，直接复用
+            if failed_token and self.access_token and self.access_token != failed_token:
+                return self.access_token
+            if not (self.refresh_token and self.app_key and self.secret_key):
+                raise BaiduUploadError(-1, "缺少 refresh_token 或应用凭据，无法刷新令牌")
+            data = self._request_json(
+                "POST",
+                OAUTH_TOKEN,
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": self.refresh_token,
+                    "client_id": self.app_key,
+                    "client_secret": self.secret_key,
+                },
+            )
+            if "error" in data or "access_token" not in data:
+                desc = data.get("error_description") or data.get("error") or "未知错误"
+                raise BaiduUploadError(-1, f"刷新令牌失败: {desc}")
             self.access_token = data["access_token"]
             # 官方：refresh_token 用后即失效，必须替换为响应里的新值
-            self.refresh_token = data.get("refresh_token", "")
+            if data.get("refresh_token"):
+                self.refresh_token = data["refresh_token"]
             self.expires_at = time.time() + int(data.get("expires_in", 2592000))
-        save_token_file({
-            "access_token": self.access_token,
-            "refresh_token": self.refresh_token,
-            "expires_at": self.expires_at,
-        })
-        return self.access_token
+            save_token_file({
+                "access_token": self.access_token,
+                "refresh_token": self.refresh_token,
+                "expires_at": self.expires_at,
+            })
+            return self.access_token
 
     def _token(self) -> str:
         with self._token_lock:
+            self._sync_from_disk_locked()
+            # 提前 5 分钟主动刷新即将过期的 token
+            if (
+                self.refresh_token
+                and self.app_key
+                and self.secret_key
+                and (not self.access_token or (self.expires_at and self.expires_at - time.time() < 300))
+            ):
+                return self.refresh_access_token(failed_token=self.access_token)
             return self.access_token
 
     def _call(self, method: str, url: str, *, retry_auth: bool = True, **kwargs) -> dict:
-        """带 access_token 调用 API；遇到令牌失效自动刷新后重试一次。"""
-        params = dict(kwargs.pop("params", {}))
-        params["access_token"] = self._token()
-        resp = self._session.request(method, url, params=params, timeout=TIMEOUT, **kwargs)
-        try:
-            data = resp.json()
-        except ValueError:
-            raise BaiduUploadError(-1, f"非 JSON 响应: {resp.text[:200]}")
+        """带 access_token 调用 API；遇到令牌失效自动刷新后保留原始参数重试一次。"""
+        orig_params = dict(kwargs.pop("params", {}))
+        used_token = self._token()
+        req_params = dict(orig_params)
+        req_params["access_token"] = used_token
+        data = self._request_json(method, url, params=req_params, **kwargs)
         errno = data.get("errno")
         if errno in (3, -6, 31034) and retry_auth and self.refresh_token:
-            self.refresh_access_token()
-            return self._call(method, url, retry_auth=False, **kwargs)
+            self.refresh_access_token(failed_token=used_token)
+            return self._call(method, url, retry_auth=False, params=orig_params, **kwargs)
         if errno not in (0, None):
             raise BaiduUploadError(errno, data.get("errmsg") or data.get("error_msg") or str(data), data)
         return data
@@ -342,25 +465,37 @@ class BaiduNetdisk:
     def _remote_path(self, filename: str) -> str:
         return f"{self.remote_dir.rstrip('/')}/{Path(filename).name}"
 
+    @staticmethod
+    def _read_chunk(local_path: str, offset: int, length: int) -> bytes:
+        """跨平台线程安全分片读取，避免 Windows 无 os.pread 与关闭句柄竞争。"""
+        with open(local_path, "rb") as tf:
+            tf.seek(offset)
+            return tf.read(length)
+
     # ---------- 三步上传 ----------
     def upload(self, local_path: str, progress=None, cancel=None) -> dict:
         """上传单个文件。progress(pct: int, detail: str)，cancel() -> bool。"""
         if not self.enabled:
-            raise BaiduUploadError(-1, "百度网盘上传未启用（缺少 BAIDU_ACCESS_TOKEN）")
+            raise BaiduUploadError(-1, "百度网盘上传未启用或未授权")
         if not os.path.isfile(local_path):
             raise FileNotFoundError(local_path)
 
+        def check_cancel() -> None:
+            if cancel and cancel():
+                raise DownloadCancelled()
+
         def report(pct, detail):
+            check_cancel()
             if progress:
                 progress(pct, detail)
-            if cancel and cancel():
-                raise __import__("exceptions").DownloadCancelled()
 
         size = os.path.getsize(local_path)
         vip_type = self._vip_type()
-        chunk_size, _ = plan_chunk_size(size, vip_type)  # 超上限在此直接报错
+        chunk_size, _ = plan_chunk_size(size, vip_type)  # 超上限或 0 字节在此直接报错
         report(0, f"计算文件校验值（{size / 1024 ** 3:.2f} GB，{chunk_size // 1024 // 1024} MB/片）")
         content_md5, slice_md5, block_list, size = self._md5_and_blocks(local_path, chunk_size)
+        if not block_list:
+            raise BaiduUploadError(-1, "文件大小为 0 字节，无法上传")
         remote_path = self._remote_path(local_path)
         report(2, f"准备上传 {size / 1024 / 1024:.1f} MB / {len(block_list)} 分片")
 
@@ -375,49 +510,84 @@ class BaiduNetdisk:
             "rtype": "3",  # 同名覆盖，与 create 保持一致
             "autoinit": "1",
         }
-        # 断点续传：带上次的 uploadid，服务端返回还需上传的分片序号
-        if self._uploadid_for(remote_path):
-            pre_data["uploadid"] = self._uploadid_for(remote_path)
-        pre = self._call("POST", f"{BASE}/xpan/file", params={"method": "precreate"}, data=pre_data)
+        # 断点续传：仅当缓存的 uploadid 对应同一文件且未过期时复用
+        cached_uid = self._uploadid_for(remote_path, size, content_md5)
+        reused_uid = False
+        if cached_uid:
+            pre_data["uploadid"] = cached_uid
+            reused_uid = True
+        try:
+            pre = self._call("POST", f"{BASE}/xpan/file", params={"method": "precreate"}, data=pre_data)
+        except BaiduUploadError:
+            # 若缓存 uploadid 失效导致 precreate 报错，清除旧 uploadid 重试一次全新预上传
+            if reused_uid:
+                self._forget_uploadid(remote_path)
+                pre_data.pop("uploadid", None)
+                reused_uid = False
+                pre = self._call("POST", f"{BASE}/xpan/file", params={"method": "precreate"}, data=pre_data)
+            else:
+                raise
+
         if pre.get("return_type") == 2:
             report(100, "秒传成功（服务端已有相同文件）")
             self._forget_uploadid(remote_path)
-            return {"path": remote_path, "size": size, "rapid": True}
+            return {"path": remote_path, "size": size, "chunks": len(block_list), "rapid": True}
 
         uploadid = pre.get("uploadid")
         if not uploadid:
             raise BaiduUploadError(-1, f"预上传未返回 uploadid: {pre}")
-        self._remember_uploadid(remote_path, uploadid)
+        self._remember_uploadid(remote_path, uploadid, size, content_md5)
 
-        # 服务端返回需要上传的分片序号；空列表按官方文档等价于 [0]
-        pending = pre.get("block_list")
-        pending = [int(i) for i in pending] if pending else list(range(len(block_list)))
+        # 服务端返回需要上传的分片序号
+        raw_pending = pre.get("block_list")
+        if isinstance(raw_pending, list):
+            if raw_pending:
+                pending = [int(i) for i in raw_pending]
+            elif reused_uid:
+                # 断点续传且所有分片云端均已就绪，直接进入合并
+                pending = []
+            else:
+                pending = list(range(len(block_list)))
+        else:
+            pending = list(range(len(block_list)))
+
         total_pending = len(pending)
         report(5, f"需上传 {total_pending}/{len(block_list)} 个分片（其余云端已有）")
 
         # 2) 分片上传（并发 + 单片重试）
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
         workers = max(1, min(8, int(os.environ.get("BAIDU_UPLOAD_WORKERS", "4"))))
+        stop_flag = threading.Event()
 
-        # 每线程各自按需 pread 分片，内存占用 = workers × chunk_size，绝不整文件缓存
-        def _upload_one(fd: int, idx: int) -> None:
-            chunk = os.pread(fd, chunk_size, idx * chunk_size)
+        def _upload_one(idx: int) -> None:
+            if stop_flag.is_set() or (cancel and cancel()):
+                raise DownloadCancelled()
+            chunk = self._read_chunk(local_path, idx * chunk_size, chunk_size)
             if not chunk:
                 raise BaiduUploadError(-1, f"分片 {idx} 读取为空，文件可能在上传中被修改")
-            self._upload_chunk(remote_path, uploadid, idx, chunk)
+            self._upload_chunk(remote_path, uploadid, idx, chunk, stop_flag=stop_flag, cancel=cancel)
 
-        done = 0
-        with open(local_path, "rb") as f:
-            fd = f.fileno()
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {pool.submit(_upload_one, fd, idx): idx for idx in pending}
+        if pending:
+            done = 0
+            pool = ThreadPoolExecutor(max_workers=workers)
+            try:
+                futures = {pool.submit(_upload_one, idx): idx for idx in pending}
                 for fut in as_completed(futures):
-                    fut.result()  # 单片失败抛异常，整体失败但 uploadid 已保存，下次可续传
+                    try:
+                        fut.result()
+                    except Exception:
+                        stop_flag.set()
+                        for other in futures:
+                            other.cancel()
+                        raise
                     done += 1
-                    report(5 + int(90 * done / max(total_pending, 1)),
-                           f"上传分片 {done}/{total_pending}（并发 {workers}）")
+                    report(
+                        5 + int(90 * done / max(total_pending, 1)),
+                        f"上传分片 {done}/{total_pending}（并发 {workers}）",
+                    )
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
 
+        check_cancel()
         # 3) 创建文件（合并分片）
         report(97, "合并分片")
         created = self._call(
@@ -428,53 +598,93 @@ class BaiduNetdisk:
                 "path": remote_path,
                 "size": str(size),
                 "isdir": "0",
-                "block_list": __import__("json").dumps(block_list),
+                "block_list": json.dumps(block_list),
                 "uploadid": uploadid,
                 "rtype": "3",
             },
         )
         self._forget_uploadid(remote_path)
         report(100, f"上传完成: {created.get('path', remote_path)}")
-        return {"path": created.get("path", remote_path), "size": size, "rapid": False}
+        return {
+            "path": created.get("path", remote_path),
+            "size": size,
+            "chunks": len(block_list),
+            "rapid": False,
+        }
 
     # ---------- 断点续传状态 ----------
-    def _uploadid_path(self, remote_path: str) -> str:
+    def _uploadid_path(self, remote_path: str) -> Path:
         key = hashlib.md5(remote_path.encode("utf-8")).hexdigest()
-        return str(config_dir() / f"uploadid_{key}.json")
+        return config_dir() / f"uploadid_{key}.json"
 
-    def _uploadid_for(self, remote_path: str) -> str | None:
+    def _uploadid_for(self, remote_path: str, size: int | None = None, content_md5: str | None = None) -> str | None:
         p = self._uploadid_path(remote_path)
-        if not os.path.isfile(p):
+        if not p.is_file():
             return None
         try:
             with open(p, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if data.get("remote_path") == remote_path:
-                return data.get("uploadid")
+            if data.get("remote_path") != remote_path:
+                return None
+            ts = float(data.get("ts", 0) or 0)
+            if ts and time.time() - ts > UPLOADID_TTL:
+                self._forget_uploadid(remote_path)
+                return None
+            if size is not None and data.get("size") not in (None, size):
+                return None
+            if content_md5 is not None and data.get("content_md5") not in (None, content_md5):
+                return None
+            return data.get("uploadid")
         except (OSError, ValueError):
-            pass
-        return None
+            return None
 
-    def _remember_uploadid(self, remote_path: str, uploadid: str) -> None:
+    def _remember_uploadid(
+        self, remote_path: str, uploadid: str, size: int | None = None, content_md5: str | None = None
+    ) -> None:
         p = self._uploadid_path(remote_path)
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump({"remote_path": remote_path, "uploadid": uploadid, "ts": time.time()}, f)
-
-    def _forget_uploadid(self, remote_path: str) -> None:
-        p = self._uploadid_path(remote_path)
-        if os.path.isfile(p):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.parent / f".{p.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        payload = {
+            "remote_path": remote_path,
+            "uploadid": uploadid,
+            "size": size,
+            "content_md5": content_md5,
+            "ts": time.time(),
+        }
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp, p)
+        except OSError:
             try:
-                os.remove(p)
+                if tmp.exists():
+                    tmp.unlink()
             except OSError:
                 pass
 
-    def _upload_chunk(self, remote_path: str, uploadid: str, idx: int, chunk: bytes) -> None:
-        """单片上传，带指数退避重试。"""
-        import time as _time
+    def _forget_uploadid(self, remote_path: str) -> None:
+        p = self._uploadid_path(remote_path)
+        if p.is_file():
+            try:
+                p.unlink()
+            except OSError:
+                pass
 
+    def _upload_chunk(
+        self,
+        remote_path: str,
+        uploadid: str,
+        idx: int,
+        chunk: bytes,
+        *,
+        stop_flag: threading.Event | None = None,
+        cancel=None,
+    ) -> None:
+        """单片上传，带指数退避重试与取消检查。"""
         last = None
         for attempt in range(3):
+            if (stop_flag and stop_flag.is_set()) or (cancel and cancel()):
+                raise DownloadCancelled()
             try:
                 self._call(
                     "POST",
@@ -489,10 +699,17 @@ class BaiduNetdisk:
                     files={"file": (Path(remote_path).name, chunk)},
                 )
                 return
+            except DownloadCancelled:
+                raise
             except Exception as e:  # noqa: BLE001 - 单片失败重试
                 last = e
                 if attempt < 2:
-                    _time.sleep(2 ** attempt)
+                    wait_sec = 2 ** attempt
+                    if stop_flag:
+                        if stop_flag.wait(wait_sec):
+                            raise DownloadCancelled()
+                    else:
+                        time.sleep(wait_sec)
         raise last
 
     def verify_upload(self, remote_path: str, expected_size: int) -> bool:
@@ -501,8 +718,6 @@ class BaiduNetdisk:
         只比 size 不比 md5 —— 百度返回的 md5 是其自有指纹算法（含非 hex 字符），
         不能与标准 MD5 直接比较。size 一致 + create 返回成功足以证明上传落盘。
         """
-        import posixpath
-
         directory = posixpath.dirname(remote_path)
         filename = posixpath.basename(remote_path)
         page = 0
@@ -514,6 +729,8 @@ class BaiduNetdisk:
             )
             entries = data.get("list", [])
             for item in entries:
+                if item.get("isdir") == 1:
+                    continue
                 if posixpath.basename(item.get("path", "")) == filename:
                     return int(item.get("size", -1)) == int(expected_size)
             if len(entries) < 1000:
@@ -521,16 +738,23 @@ class BaiduNetdisk:
             page += 1000
 
 
-_auth_state: dict | None = None  # 跨请求的设备码授权会话
-
-
 def get_client() -> BaiduNetdisk:
-    """取上传实例；授权会话状态挂在模块级，保证跨 API 请求保持。"""
-    client = BaiduNetdisk()
-    global _auth_state
-    if _auth_state is not None:
-        client._device = _auth_state
-    return client
+    """获取进程级共享的网盘上传实例，确保锁与 token 状态跨线程/跨请求一致。"""
+    global _client_singleton
+    with _client_init_lock:
+        if _client_singleton is None:
+            _client_singleton = BaiduNetdisk()
+        with _AUTH_STATE_LOCK:
+            if _auth_state is not None:
+                _client_singleton._device = _auth_state
+        return _client_singleton
+
+
+def reset_client() -> None:
+    """重置单例（主要供测试使用）。"""
+    global _client_singleton
+    with _client_init_lock:
+        _client_singleton = None
 
 
 def save_auth_state(state: dict | None) -> None:

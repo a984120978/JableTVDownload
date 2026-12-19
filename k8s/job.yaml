@@ -23,10 +23,14 @@ spec:
         - name: downloader
           image: jable-downloader:latest
           imagePullPolicy: IfNotPresent  # 本地測試用，不強制從 Registry 拉取
+          command: ["python", "main.py"]
+          args: ["--url", "$(URL)"]
           env:
             # 傳入目標影片網址
             - name: URL
               value: "https://jable.tv/videos/ipx-486/"  # ← 修改這裡
+            - name: DOWNLOAD_DIR
+              value: "/downloads"
             # 從 ConfigMap 取得設定
             - name: CHROME_BIN
               valueFrom:
