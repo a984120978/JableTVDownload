@@ -69,7 +69,8 @@ def _valid_url(url: str) -> str:
     url = url.strip()
     if not url.startswith(("http://", "https://")):
         raise HTTPException(422, "URL 必须以 http:// 或 https:// 开头")
-    return url
+    from download import normalize_url
+    return normalize_url(url)
 
 
 @app.get("/api/stats")

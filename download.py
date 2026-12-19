@@ -14,6 +14,21 @@ from exceptions import DownloadCancelled
 from ffmpeg_util import require_ffmpeg
 
 
+def normalize_url(url: str) -> str:
+    """归一化影片 URL：路径确保以 / 结尾。
+
+    jable.tv 的 /videos/xxx（无尾斜杠）会跳到 404.php，必须带 / 才能拿到 m3u8。
+    """
+    from urllib.parse import urlparse, urlunparse
+
+    url = url.strip()
+    parsed = urlparse(url)
+    path = parsed.path
+    if path and not path.endswith("/"):
+        path += "/"
+    return urlunparse(parsed._replace(path=path))
+
+
 def download(url, progress=None, cancel=None, base_dir=None):
     """
     下载单个影片。
@@ -32,6 +47,8 @@ def download(url, progress=None, cancel=None, base_dir=None):
 
     def check_cancel():
         return bool(cancel and cancel())
+
+    url = normalize_url(url)
 
     require_ffmpeg()
 
