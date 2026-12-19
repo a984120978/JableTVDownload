@@ -27,7 +27,7 @@ services:
       - ./downloads:/downloads
       - ./data:/app/data
       - jable_config:/config
-    restart: unless-stopped
+    restart: "no"
 
   # ---- (可选) 任务队列扩展预留 ----
   # 当前版本用 SQLite + ThreadPoolExecutor，不依赖 Redis
