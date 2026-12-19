@@ -276,20 +276,37 @@ class TaskService:
                 (key or "\x00never", url),
             ).fetchall()
 
+            reuse = None
             for row in rows:
                 if row["status"] in ACTIVE_STATUSES:
                     return self._row_to_dict(row), False
                 if row["status"] == "success" and self._still_has_copy(row):
                     return self._row_to_dict(row), False
+                if reuse is None:
+                    reuse = row  # 失败/取消/无副本的旧记录 → 原地重置复用
 
             now = time.time()
-            task_id = uuid.uuid4().hex[:12]
-            name = key or url.rstrip("/").split("/")[-1] or task_id
-            self._conn.execute(
-                "INSERT INTO tasks (id,url,video_key,title,status,created_at,updated_at) "
-                "VALUES (?,?,?,?,'pending',?,?)",
-                (task_id, url, key, name, now, now),
-            )
+            if reuse is not None:
+                # 同一番号只保留一条任务记录：重试时重置原记录，不再堆多条
+                task_id = reuse["id"]
+                self._conn.execute(
+                    "UPDATE tasks SET url=?, video_key=?, title=?, status='pending', stage='', progress=0, "
+                    "message='', error=NULL, output_path=NULL, upload_status='disabled', upload_progress=0, "
+                    "upload_error=NULL, upload_path=NULL, upload_retries=0, upload_started_at=NULL, "
+                    "upload_finished_at=NULL, upload_bytes=NULL, upload_chunks=NULL, upload_verified=0, "
+                    "local_deleted=0, local_deleted_at=NULL, started_at=NULL, finished_at=NULL, "
+                    "created_at=?, updated_at=? WHERE id=?",
+                    (url, key, key or url.rstrip("/").split("/")[-1] or task_id, now, now, task_id),
+                )
+                self._conn.execute("DELETE FROM upload_logs WHERE task_id=?", (task_id,))
+            else:
+                task_id = uuid.uuid4().hex[:12]
+                name = key or url.rstrip("/").split("/")[-1] or task_id
+                self._conn.execute(
+                    "INSERT INTO tasks (id,url,video_key,title,status,created_at,updated_at) "
+                    "VALUES (?,?,?,?,'pending',?,?)",
+                    (task_id, url, key, name, now, now),
+                )
             self._conn.commit()
             task = self.get(task_id)
 

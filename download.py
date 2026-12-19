@@ -1,6 +1,7 @@
 import requests
 import os
 import re
+import time
 import urllib.request
 import m3u8
 from config import headers
@@ -67,10 +68,22 @@ def download(url, progress=None, cancel=None, base_dir=None):
     os.makedirs(folderPath, exist_ok=True)
 
     dr = None
+    m3u8url = None
     try:
         dr = initWebDriver()
         dr.get(url)
-        html = dr.page_source
+        # m3u8 地址由前端 JS 注入，首次 page_source 可能还没出现 → 轮询等待，最多 25 秒
+        deadline = time.time() + 25
+        html = ""
+        while time.time() < deadline:
+            html = dr.page_source
+            result = re.search(r"https://.+m3u8", html)
+            if result:
+                m3u8url = result[0]
+                break
+            if check_cancel():
+                raise DownloadCancelled()
+            time.sleep(0.5)
     finally:
         if dr is not None:
             try:
@@ -80,10 +93,8 @@ def download(url, progress=None, cancel=None, base_dir=None):
     if check_cancel():
         raise DownloadCancelled()
 
-    result = re.search(r"https://.+m3u8", html)
-    if not result:
+    if not m3u8url:
         raise RuntimeError('页面中未找到 m3u8 地址（可能的反爬或影片失效）')
-    m3u8url = result[0]
     report("parse", 6, '已取得 m3u8 位址')
 
     downloadurl = m3u8url.rsplit('/', 1)[0]
