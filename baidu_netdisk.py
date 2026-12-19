@@ -35,9 +35,41 @@ PCS_BASE = "https://d.pcs.baidu.com/rest/2.0/pcs"
 OAUTH_TOKEN = "https://openapi.baidu.com/oauth/2.0/token"
 DEVICE_CODE_URL = "https://openapi.baidu.com/oauth/2.0/device/code"
 UA = {"User-Agent": "pan.baidu.com"}
-CHUNK_SIZE = 4 * 1024 * 1024  # 官方固定 4MB 分片
+MIN_CHUNK_SIZE = 4 * 1024 * 1024   # 官方最小分片 4MB（第一个分片不得小于 4MB）
+MAX_CHUNKS = 1024                  # 官方分片数量上限
+# 会员等级(vip_type) → (单分片上限, 单文件上限)
+TIER_LIMITS = {
+    0: (4 * 1024 * 1024, 4 * 1024 ** 3),      # 普通用户 4MB / 4GB
+    1: (16 * 1024 * 1024, 10 * 1024 ** 3),    # 会员 16MB / 10GB
+    2: (32 * 1024 * 1024, 20 * 1024 ** 3),    # 超级会员 32MB / 20GB
+}
 SLICE_MD5_SIZE = 256 * 1024  # 校验段：文件前 256KB
 TIMEOUT = 60
+
+
+def plan_chunk_size(size: int, vip_type: int = 0) -> tuple[int, int]:
+    """按文件大小与会员等级计算分片大小。返回 (chunk_size, max_file_size)。
+
+    规则：分片数 ≤ 1024；分片大小 4MB 对齐；不超过该等级单分片上限。
+    超过单文件上限（普通 4GB / 会员 10GB / 超会 20GB）直接报错，不白传。
+    """
+    max_chunk, max_file = TIER_LIMITS.get(vip_type, TIER_LIMITS[0])
+    if size > max_file:
+        raise BaiduUploadError(
+            -1,
+            f"文件 {size / 1024 ** 3:.2f} GB 超过百度网盘单文件上限 "
+            f"{max_file / 1024 ** 3:.0f} GB（普通用户 4GB / 会员 10GB / 超级会员 20GB）",
+        )
+    # 最小满足 1024 片的分片大小，向上对齐到 4MB 的倍数
+    need = (size + MAX_CHUNKS - 1) // MAX_CHUNKS
+    chunk = max(MIN_CHUNK_SIZE, ((need + MIN_CHUNK_SIZE - 1) // MIN_CHUNK_SIZE) * MIN_CHUNK_SIZE)
+    if chunk > max_chunk:
+        raise BaiduUploadError(
+            -1,
+            f"文件过大：按 {MAX_CHUNKS} 片计算需要 {chunk // 1024 // 1024} MB/片，"
+            f"超过当前账号单分片上限 {max_chunk // 1024 // 1024} MB",
+        )
+    return chunk, max_file
 
 
 def config_dir() -> Path:
@@ -148,7 +180,7 @@ class BaiduNetdisk:
             "token_valid": token_ok,
             "can_refresh": bool(self.refresh_token and has_app),
             "remote_dir": self.remote_dir,
-            "chunk_size_mb": CHUNK_SIZE // 1024 // 1024,
+            "chunk_size_mb": MIN_CHUNK_SIZE // 1024 // 1024,
         }
 
     # ---------- 设备码授权 ----------
@@ -266,8 +298,8 @@ class BaiduNetdisk:
 
     # ---------- 文件校验 ----------
     @staticmethod
-    def _md5_and_blocks(path: str):
-        """计算文件 MD5、前 256KB 校验段 MD5，以及每 4MB 分片的 MD5 列表。"""
+    def _md5_and_blocks(path: str, chunk_size: int = MIN_CHUNK_SIZE):
+        """计算文件 MD5、前 256KB 校验段 MD5，以及按 chunk_size 切分的分片 MD5 列表。"""
         md5 = hashlib.md5()
         slice_md5 = hashlib.md5()
         block_list = []
@@ -284,20 +316,28 @@ class BaiduNetdisk:
                 md5.update(chunk)
                 if already < SLICE_MD5_SIZE:
                     slice_md5.update(chunk[: SLICE_MD5_SIZE - already])
-                # 按 4MB 累积分片
+                # 按 chunk_size 累积分片
                 pos = 0
                 while pos < len(chunk):
-                    take = min(CHUNK_SIZE - block_bytes, len(chunk) - pos)
+                    take = min(chunk_size - block_bytes, len(chunk) - pos)
                     block.update(chunk[pos : pos + take])
                     block_bytes += take
                     pos += take
-                    if block_bytes == CHUNK_SIZE:
+                    if block_bytes == chunk_size:
                         block_list.append(block.hexdigest())
                         block = hashlib.md5()
                         block_bytes = 0
         if block_bytes:
             block_list.append(block.hexdigest())
         return md5.hexdigest(), slice_md5.hexdigest(), block_list, size
+
+    def _vip_type(self) -> int:
+        """查询账号会员等级：0 普通 / 1 会员 / 2 超级会员。查不到按普通处理。"""
+        try:
+            r = self._call("GET", f"{BASE}/xpan/nas", params={"method": "uinfo"})
+            return int(r.get("vip_type", 0) or 0)
+        except Exception:  # noqa: BLE001
+            return 0
 
     def _remote_path(self, filename: str) -> str:
         return f"{self.remote_dir.rstrip('/')}/{Path(filename).name}"
@@ -316,8 +356,11 @@ class BaiduNetdisk:
             if cancel and cancel():
                 raise __import__("exceptions").DownloadCancelled()
 
-        report(0, "计算文件校验值")
-        content_md5, slice_md5, block_list, size = self._md5_and_blocks(local_path)
+        size = os.path.getsize(local_path)
+        vip_type = self._vip_type()
+        chunk_size, _ = plan_chunk_size(size, vip_type)  # 超上限在此直接报错
+        report(0, f"计算文件校验值（{size / 1024 ** 3:.2f} GB，{chunk_size // 1024 // 1024} MB/片）")
+        content_md5, slice_md5, block_list, size = self._md5_and_blocks(local_path, chunk_size)
         remote_path = self._remote_path(local_path)
         report(2, f"准备上传 {size / 1024 / 1024:.1f} MB / {len(block_list)} 分片")
 
@@ -356,29 +399,24 @@ class BaiduNetdisk:
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
         workers = max(1, min(8, int(os.environ.get("BAIDU_UPLOAD_WORKERS", "4"))))
-        chunk_cache: dict[int, bytes] = {}  # 并发读盘，缓存到内存
-        try:
-            with open(local_path, "rb") as f:
-                for idx in pending:
-                    f.seek(idx * CHUNK_SIZE)
-                    chunk_cache[idx] = f.read(CHUNK_SIZE)
-                    if not chunk_cache[idx]:
-                        raise BaiduUploadError(-1, f"分片 {idx} 读取为空，文件可能在上传中被修改")
 
-            done = 0
+        # 每线程各自按需 pread 分片，内存占用 = workers × chunk_size，绝不整文件缓存
+        def _upload_one(fd: int, idx: int) -> None:
+            chunk = os.pread(fd, chunk_size, idx * chunk_size)
+            if not chunk:
+                raise BaiduUploadError(-1, f"分片 {idx} 读取为空，文件可能在上传中被修改")
+            self._upload_chunk(remote_path, uploadid, idx, chunk)
+
+        done = 0
+        with open(local_path, "rb") as f:
+            fd = f.fileno()
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {
-                    pool.submit(self._upload_chunk, remote_path, uploadid, idx, chunk_cache[idx]): idx
-                    for idx in pending
-                }
+                futures = {pool.submit(_upload_one, fd, idx): idx for idx in pending}
                 for fut in as_completed(futures):
-                    idx = futures[fut]
                     fut.result()  # 单片失败抛异常，整体失败但 uploadid 已保存，下次可续传
                     done += 1
                     report(5 + int(90 * done / max(total_pending, 1)),
                            f"上传分片 {done}/{total_pending}（并发 {workers}）")
-        finally:
-            chunk_cache.clear()
 
         # 3) 创建文件（合并分片）
         report(97, "合并分片")

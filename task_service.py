@@ -68,6 +68,7 @@ class TaskService:
                     upload_progress INTEGER NOT NULL DEFAULT 0,
                     upload_error TEXT,
                     upload_path TEXT,
+                    upload_retries INTEGER NOT NULL DEFAULT 0,
                     upload_started_at REAL,
                     upload_finished_at REAL,
                     upload_bytes INTEGER,
@@ -90,6 +91,7 @@ class TaskService:
                 ("upload_progress", "INTEGER NOT NULL DEFAULT 0"),
                 ("upload_error", "TEXT"),
                 ("upload_path", "TEXT"),
+                ("upload_retries", "INTEGER NOT NULL DEFAULT 0"),
                 ("upload_started_at", "REAL"),
                 ("upload_finished_at", "REAL"),
                 ("upload_bytes", "INTEGER"),
@@ -131,7 +133,6 @@ class TaskService:
 
         # 自动重试/巡检/清理配置
         self.upload_retry_max = max(0, int(os.environ.get("UPLOAD_RETRY_MAX", "3")))
-        self.upload_retry_count: dict[str, int] = {}
         self.cleanup_days = max(0, int(os.environ.get("TASK_RETENTION_DAYS", "30")))
         self.verify_interval = max(0, int(os.environ.get("NETDISK_VERIFY_INTERVAL", "3600")))
         self._stop = threading.Event()
@@ -469,6 +470,7 @@ class TaskService:
             upload_progress=0,
             upload_started_at=time.time(),
             upload_bytes=size,
+            upload_error=None,
             message="正在上传至百度网盘",
         )
 
@@ -511,6 +513,7 @@ class TaskService:
                     upload_status="success",
                     upload_progress=100,
                     upload_path=remote_path,
+                    upload_error=None,
                     upload_finished_at=time.time(),
                     message="已上传网盘并清理本地文件",
                 )
@@ -543,6 +546,7 @@ class TaskService:
         if not task or task["status"] != "success" or not task.get("output_path"):
             return False
         folder = task["output_path"]
+        self._update(task_id, upload_retries=0)
         future = self._executor.submit(self._upload_after_success, task_id, folder)
         self._futures[task_id + ":upload"] = future
         future.add_done_callback(lambda _f: self._futures.pop(task_id + ":upload", None))
@@ -567,20 +571,20 @@ class TaskService:
             return
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id FROM tasks WHERE status='success' AND upload_status='failed' "
-                "AND upload_error IS NOT NULL AND local_deleted=0"
+                "SELECT id, output_path, upload_retries FROM tasks "
+                "WHERE status='success' AND upload_status='failed' "
+                "AND upload_error IS NOT NULL AND local_deleted=0 "
+                "AND upload_retries < ?",
+                (self.upload_retry_max,),
             ).fetchall()
         for row in rows:
             tid = row["id"]
-            tries = self.upload_retry_count.get(tid, 0)
-            if tries >= self.upload_retry_max:
+            if not row["output_path"]:
                 continue
-            task = self.get(tid)
-            if not task or not task.get("output_path"):
-                continue
-            self.upload_retry_count[tid] = tries + 1
-            self.log_upload(tid, "auto_retry", f"自动重试上传（第 {tries + 1}/{self.upload_retry_max} 次）")
-            self._executor.submit(self._upload_after_success, tid, task["output_path"])
+            tries = row["upload_retries"] + 1
+            self._update(tid, upload_retries=tries)
+            self.log_upload(tid, "auto_retry", f"自动重试上传（第 {tries}/{self.upload_retry_max} 次）")
+            self._executor.submit(self._upload_after_success, tid, row["output_path"])
 
     def _cleanup_old_records(self) -> None:
         cutoff = time.time() - self.cleanup_days * 86400
@@ -592,7 +596,6 @@ class TaskService:
             for tid in ids:
                 self._conn.execute("DELETE FROM upload_logs WHERE task_id=?", (tid,))
                 self._conn.execute("DELETE FROM tasks WHERE id=?", (tid,))
-                self.upload_retry_count.pop(tid, None)
             if ids:
                 self._conn.commit()
 
